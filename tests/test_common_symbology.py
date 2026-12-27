@@ -1177,3 +1177,32 @@ def test_instrument_map_resolve_definition(
     for i, (instrument_id, date) in enumerate(zip(instrument_ids, dates)):
         resolve_result = store._instrument_map.resolve(instrument_id, date)
         assert resolve_many_result[i] == resolve_result
+
+
+def test_insert_symbol_mapping_msg_undefined_start_uses_epoch(
+    instrument_map: InstrumentMap,
+) -> None:
+    """
+    Test that an undefined SymbolMappingMsg start_ts maps from 1970-01-01,
+    not 1677 (which wraps to a huge unsigned timestamp in the transcoder).
+    """
+    # Arrange
+    msg = SymbolMappingMsg(
+        publisher_id=0,
+        instrument_id=1234,
+        ts_event=UNDEF_TIMESTAMP,
+        stype_in=SType.RAW_SYMBOL,
+        stype_in_symbol="test",
+        stype_out=SType.INSTRUMENT_ID,
+        stype_out_symbol="1234",
+        start_ts=UNDEF_TIMESTAMP,
+        end_ts=UNDEF_TIMESTAMP,
+    )
+
+    # Act
+    instrument_map.insert_symbol_mapping_msg(msg)
+
+    # Assert
+    assert instrument_map._starts[0] == np.datetime64("1970-01-01")
+    assert instrument_map.resolve(1234, dt.date(1970, 1, 1)) == "test"
+    assert instrument_map.resolve(1234, dt.date(1969, 12, 31)) is None

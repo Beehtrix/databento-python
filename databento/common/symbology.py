@@ -397,7 +397,10 @@ class InstrumentMap:
 
         """
         if msg.start_ts == UNDEF_TIMESTAMP:
-            start_ts = pd.Timestamp.min
+            # Use the Unix epoch rather than pd.Timestamp.min (1677): the DBN
+            # transcoder converts the date to unsigned nanoseconds since 1970,
+            # so a pre-1970 date wraps around to a value after end_ts.
+            start_ts = pd.Timestamp("1970-01-01")
         else:
             start_ts = msg.pretty_start_ts
 
