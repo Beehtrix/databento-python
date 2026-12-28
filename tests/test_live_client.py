@@ -5,9 +5,13 @@ Unit tests for the Live client.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import pathlib
 import random
+import socket
 import string
+import threading
+import time
 from collections.abc import Callable
 from io import BytesIO
 from unittest.mock import MagicMock
@@ -1256,6 +1260,96 @@ async def test_live_async_iteration_backpressure(
     # Assert
     assert len(records) == 4
     assert live_client._session._dbn_queue.empty()
+
+
+def test_live_sync_iteration_paused_reading_heartbeat_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Test that a full record queue pausing reading for longer than the
+    heartbeat timeout does not disconnect the session, and that the heartbeat
+    clock restarts when reading resumes.
+    """
+    # Arrange
+    monkeypatch.setattr(session, "DBN_QUEUE_CAPACITY", 2)
+    monkeypatch.setattr(session, "CLIENT_TIMEOUT_MARGIN_SECONDS", 0)
+    now = time.time_ns()
+    metadata = bytes(
+        databento_dbn.Metadata(
+            dataset="GLBX.MDP3",
+            start=now,
+            stype_in=None,
+            stype_out=SType.INSTRUMENT_ID,
+            schema=None,
+            version=3,
+        ),
+    )
+
+    def trade(ts_event: int) -> bytes:
+        return bytes(
+            databento_dbn.TradeMsg(
+                1,
+                1,
+                ts_event,
+                10**9,
+                1,
+                databento_dbn.Action.TRADE,
+                databento_dbn.Side.BID,
+                0,
+                ts_event,
+            ),
+        )
+
+    def run_gateway(server: socket.socket) -> None:
+        connection, _ = server.accept()
+        try:
+            lines = connection.makefile("rb")
+            connection.sendall(b"lsg_version=0.0.0\ncram=test\n")
+            lines.readline()
+            connection.sendall(b"success=1|session_id=1\n")
+            while not lines.readline().startswith(b"start_session"):
+                pass
+            connection.sendall(metadata + b"".join(trade(now + i * 1000) for i in range(4)))
+            with contextlib.suppress(OSError):
+                time.sleep(4)
+        finally:
+            connection.close()
+
+    server = socket.create_server(("127.0.0.1", 0))
+    gateway_thread = threading.Thread(target=run_gateway, args=(server,), daemon=True)
+    gateway_thread.start()
+
+    live_client = client.Live(
+        key="db-" + "0" * 29,
+        gateway="127.0.0.1",
+        port=server.getsockname()[1],
+        heartbeat_interval_s=1,
+    )
+    live_client.subscribe(
+        dataset=Dataset.GLBX_MDP3,
+        schema=Schema.TRADES,
+        symbols="ESH7",
+    )
+
+    records: list[DBNRecord] = []
+    try:
+        # Act
+        live_it = iter(live_client)
+        records.append(next(live_it))
+        assert live_client._session._dbn_queue.is_full()
+        assert not live_client._session.is_reading()
+        # Pause reading longer than the heartbeat interval and timeout margin
+        time.sleep(3)
+        for _ in range(3):
+            records.append(next(live_it))
+
+        # Assert
+        assert len(records) == 4
+        assert not live_client._session.is_disconnected()
+    finally:
+        live_client.terminate()
+        server.close()
+        gateway_thread.join(timeout=5)
 
 
 async def test_live_async_iteration_dropped(

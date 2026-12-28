@@ -331,6 +331,7 @@ class _SessionProtocol(DatabentoLiveProtocol):
         self._last_ts_event: int | None = None
         self._last_msg_loop_time: float = math.inf
         self._last_queue_full_warning_t: float = -math.inf
+        self._reading_paused: bool = False
 
     def received_metadata(self, metadata: databento_dbn.Metadata) -> None:
         if self._metadata:
@@ -395,7 +396,19 @@ class _SessionProtocol(DatabentoLiveProtocol):
                     self._dbn_queue.qsize(),
                 )
                 self._last_queue_full_warning_t = now
+            self._reading_paused = True
             self.transport.pause_reading()
+
+    def resume_reading(self) -> None:
+        """
+        Resume reading from the connection and restart the heartbeat clock.
+
+        No message can be received while reading is paused, so the time spent
+        paused must not count towards the heartbeat timeout.
+        """
+        self._reading_paused = False
+        self._last_msg_loop_time = self._loop.time()
+        self.transport.resume_reading()
 
 
 class LiveSession:
@@ -545,7 +558,16 @@ class LiveSession:
         with self._lock:
             if self._transport is None:
                 return
-            self._loop.call_soon_threadsafe(self._transport.resume_reading)
+            self._loop.call_soon_threadsafe(self._resume_reading)
+
+    def _resume_reading(self) -> None:
+        with self._lock:
+            if self._transport is None:
+                return
+            if self._protocol is not None:
+                self._protocol.resume_reading()
+            else:
+                self._transport.resume_reading()
 
     def is_streaming(self) -> bool:
         """
@@ -821,6 +843,8 @@ class LiveSession:
     async def _heartbeat_monitor(self, protocol: _SessionProtocol) -> None:
         while not protocol.disconnected.done():
             await asyncio.sleep(1)
+            if protocol._reading_paused:
+                continue
             gap = self._loop.time() - protocol._last_msg_loop_time
             if gap > (self._heartbeat_interval_s + CLIENT_TIMEOUT_MARGIN_SECONDS):
                 logger.error(
